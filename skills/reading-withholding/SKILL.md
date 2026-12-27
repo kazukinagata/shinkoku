@@ -14,7 +14,7 @@ description: >
 ファイルが PDF（`.pdf`）の場合、画像 OCR の前にテキスト抽出を試みる。
 
 1. `shinkoku pdf extract-text --file-path <path>` を実行する
-2. 抽出テキストに必要な情報（支払金額・源泉徴収税額等）が含まれていれば、テキストから構造化データを生成する
+2. 抽出テキストに必要な情報（支払金額・源泉徴収税額等）が含まれていれば、テキストから構造化データを生成する。欄名と金額の並びが崩れて対応が読み取れない場合は、3 の画像読み取りに進む
 3. テキストが不十分（スキャン PDF 等）の場合は `shinkoku pdf to-image --file-path <path> --output-dir <dir>` で PNG に変換し、以下の画像読み取りフローに進む
 
 ## 画像読み取り方法
@@ -25,9 +25,9 @@ description: >
 
 1. **2つの独立した読み取りを実行する:**
    サブエージェントが使える環境では、2つのサブエージェントを並列で起動し、それぞれ独立に画像を読み取る。
-   各サブエージェントには以下の「基本ルール」と「出力フォーマット」をプロンプトとして渡し、画像ファイルパスを指定する。
+   各サブエージェントには以下の「基本ルール」「出力フォーマット」「抽出のポイント」をプロンプトとして渡し、画像ファイルパスを指定する。
 
-2. **結果照合:** 両方の読み取り結果から主要フィールド（金額等）を比較する。
+2. **結果照合:** 両方の読み取り結果からすべての金額・人数フィールドを比較する。
 
 3. **一致の場合:** そのまま採用。「2つの独立した読み取りで結果が一致しました」と報告する。
 
@@ -40,7 +40,7 @@ description: >
 サブエージェントが利用できない環境では、以下の手順で読み取る:
 
 1. 画像ファイルを直接 Read ツールで読み取る
-2. 以下の「基本ルール」と「出力フォーマット」に従ってデータを抽出する
+2. 以下の「基本ルール」「出力フォーマット」「抽出のポイント」に従ってデータを抽出する
 3. 抽出結果をユーザーに提示し、**必ず目視確認を依頼する**
 
 ⚠ デュアル検証が利用できないため、必ずユーザーに目視確認を依頼してください。
@@ -63,10 +63,26 @@ description: >
 payer_name: 支払者名
 payment_amount: 支払金額（int）
 withheld_tax: 源泉徴収税額（int）
+salary_income_after_deduction: 給与所得控除後の金額（int）
+total_income_deductions: 所得控除の額の合計額（int）
+spouse_deduction: 配偶者（特別）控除の額（int）
+specific_relative_special_deduction: 特定親族特別控除の額（int）
 social_insurance: 社会保険料等の金額（int）
 life_insurance_deduction: 生命保険料の控除額（int）
 earthquake_insurance_deduction: 地震保険料の控除額（int）
 housing_loan_deduction: 住宅借入金等特別控除の額（int）
+basic_deduction: 基礎控除の額（int。欄が空欄なら UNKNOWN）
+dependents:
+  specific: 特定の人数（int）
+  elderly_cohabiting: 老人のうち同居の人数（内書き）（int）
+  elderly_other: 老人のうち上記以外の人数（int）
+  other: その他の人数（int）
+  specific_relative: 特親の人数（int）
+disabilities:
+  special_cohabiting: 特別障害者のうち同居の人数（内書き）（int）
+  special_other: 特別障害者のうち上記以外の人数（int）
+  other: その他の障害者の人数（int）
+taxpayer_status: 本人の 特別障害者 / その他の障害者 / 寡婦 / ひとり親 / 勤労学生 のうち該当するもの（なければ「なし」）
 life_insurance_detail:
   general_new: 一般の新保険料（int）
   general_old: 一般の旧保険料（int）
@@ -85,6 +101,37 @@ life_insurance_detail:
 - 地震保険料控除・住宅ローン控除は記載がある場合のみ抽出する
 - 支払者の名称（会社名）を抽出する
 - 記載がない項目は 0 とする
+- 令和7年12月以後の様式には「特定親族特別控除の額」欄があり、「社会保険料等の金額」欄と同じ行の隣に並ぶ。**この2つを取り違えない**。金額は必ず真上の欄名と対応させ、`social_insurance` には「社会保険料等の金額」だけを入れる
+- 「特定親族特別控除の額」に金額があり「社会保険料等の金額」が空欄に見えるときは、列のずれを疑って読み直す
+- 「社会保険料等の金額」欄が2段の場合、上段の内書きは小規模企業共済等掛金の額。`social_insurance` には下段の合計額を入れる
+- 「控除対象扶養親族等の数」の「特親」は特定親族特別控除の対象者の人数。「特定」（特定扶養親族）と区別する
+
+## 検算（必須）
+
+隣の欄との読み違いは2つの読み取りで同じように起きることがあるため、デュアル検証が一致した場合も必ず検算する。PDF のテキスト抽出や単一読み取りの場合も同じ。
+
+`total_income_deductions` が 0（年末調整をしていない源泉徴収票など）の場合は検算できない。その旨をユーザーに伝え、目視確認を依頼する。
+
+```
+total_income_deductions
+  ≟ social_insurance                      ← 小規模企業共済等掛金を含む（内書きを別に足さない）
+  + life_insurance_deduction
+  + earthquake_insurance_deduction
+  + spouse_deduction
+  + specific_relative_special_deduction
+  + basic_deduction
+  + 扶養控除                              ← 特定63万 / 老人（同居）58万 / 老人（その他）48万 / その他38万 × 人数
+  + 障害者控除                            ← 同居特別75万 / 特別40万 / その他27万 × 人数（本人分を含む）
+  + 寡婦控除27万 / ひとり親控除35万（令和9年分以後は38万）/ 勤労学生控除27万   ← 該当するもの
+```
+
+- 「特親」の人数に単価は掛けない。金額は `specific_relative_special_deduction` に入っている
+- `housing_loan_deduction` は税額控除なので足さない
+- `basic_deduction` が UNKNOWN（空欄）のときは、所得と年分から求めた額を使う。「0」と記載されているときは基礎控除の適用がないので 0 のまま計算する
+
+**一致した場合:** 「検算が一致しました」と報告する。
+
+**一致しない場合:** デュアル検証の結果にかかわらず、差額と各欄の値をユーザーに示し、元の源泉徴収票との目視確認を依頼する。確認が済むまで値を確定しない。特に `social_insurance` と `specific_relative_special_deduction` の取り違えを最初に疑う。
 
 ## 複数ファイルの処理
 
